@@ -432,19 +432,39 @@ export default function App() {
   }
 
   // ---------- keyboard ----------
+  const lastSpaceRef = useRef(0);
+  const rewindAndPlay = useCallback(async () => {
+    const e = await ensureEngine();
+    if (e.isPlaying) e.stop();
+    e.pendingSeek = 0;
+    setTransportTime(0);
+    if (timelineScrollRef.current) timelineScrollRef.current.scrollLeft = 0;
+    e.play(0);
+    setPlaying(true);
+  }, [ensureEngine]);
+
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
       if (e.code === "Space") {
         e.preventDefault();
-        togglePlay();
+        if (e.repeat) return; // ignore autorepeat from held space
+        const now = performance.now();
+        if (now - lastSpaceRef.current < 350) {
+          // double-space → rewind to bar 1 and play from start
+          lastSpaceRef.current = 0;
+          rewindAndPlay();
+        } else {
+          lastSpaceRef.current = now;
+          togglePlay();
+        }
       } else if (e.key === "Escape") {
         setSelected(null);
       }
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [togglePlay]);
+  }, [togglePlay, rewindAndPlay]);
 
   const selectedTrackUI = selected ? TRACK_UI.find((t) => t.id === selected.track) : null;
   const selectedStep = selected ? pattern[selected.track][selected.step] : null;
@@ -459,7 +479,7 @@ export default function App() {
           </span>
         </div>
         <span className="text-xs text-muted-foreground font-mono">
-          {ready ? "engine ready" : "press play to unlock audio"} · space = play/stop
+          {ready ? "engine ready" : "press play to unlock audio"} · space = play/stop · double-space = rewind to start
         </span>
       </header>
 
