@@ -155,31 +155,37 @@ export default function App() {
   useEffect(() => { engineRef.current?.setKit({ ...kit, rootMidi }); }, [kit, rootMidi]);
   useEffect(() => { engineRef.current?.setMaster(master); }, [master]);
 
-  // playhead — drives drum-grid step + timeline-second cursor + auto-scroll
+  // playhead — drives drum-grid step + timeline-second cursor + auto-scroll.
+  // setState is throttled to ~20 Hz (50 ms) to avoid re-rendering the whole timeline
+  // 60 times per second — which during recording caused tab stalls.
   useEffect(() => {
     if (!playing) return;
     let raf = 0;
+    let lastReact = 0;
+    const REACT_INTERVAL_MS = 50;
     const headerColWidth = 220;
     const tick = () => {
       const e = engineRef.current;
       if (e) {
-        setCurrentStep(e.getCurrentStep());
         const t = e.getCurrentTime();
-        setTransportTime(t);
+        const now = performance.now();
+        if (now - lastReact >= REACT_INTERVAL_MS) {
+          lastReact = now;
+          setCurrentStep(e.getCurrentStep());
+          setTransportTime(t);
+        }
+        // auto-scroll can still run every frame — it touches DOM directly, no React
         const scrollEl = timelineScrollRef.current;
         if (scrollEl) {
           const secondsPerBar = (60 / bpm) * 4;
           const pixelsPerSecond = zoom / secondsPerBar;
           const playheadAbs = headerColWidth + t * pixelsPerSecond;
           const scrollLeft = scrollEl.scrollLeft;
-          const visibleRight = scrollLeft + scrollEl.clientWidth;
-          // when playhead crosses ~80% of visible area, scroll so it sits at ~20%
           if (playheadAbs > scrollLeft + scrollEl.clientWidth * 0.8) {
             scrollEl.scrollLeft = Math.max(0, playheadAbs - scrollEl.clientWidth * 0.2);
           } else if (playheadAbs < scrollLeft) {
             scrollEl.scrollLeft = Math.max(0, playheadAbs - 40);
           }
-          void visibleRight;
         }
       }
       raf = requestAnimationFrame(tick);
@@ -448,10 +454,9 @@ export default function App() {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
       if (e.code === "Space") {
         e.preventDefault();
-        if (e.repeat) return; // ignore autorepeat from held space
+        if (e.repeat) return;
         const now = performance.now();
         if (now - lastSpaceRef.current < 350) {
-          // double-space → rewind to bar 1 and play from start
           lastSpaceRef.current = 0;
           rewindAndPlay();
         } else {
@@ -460,11 +465,21 @@ export default function App() {
         }
       } else if (e.key === "Escape") {
         setSelected(null);
+        setSelectedClipId(null);
+      } else if ((e.key === "ArrowLeft" || e.key === "ArrowRight") && selectedClipId) {
+        e.preventDefault();
+        // ctrl = 1 ms, shift = 100 ms, default = 10 ms
+        const stepMs = e.ctrlKey ? 1 : e.shiftKey ? 100 : 10;
+        const dir = e.key === "ArrowLeft" ? -1 : 1;
+        const clip = audioTracks.find((t) => t.id === selectedClipId);
+        if (!clip) return;
+        const next = Math.max(0, Math.round((clip.offset + (dir * stepMs) / 1000) * 1000) / 1000);
+        setAudioOffset(selectedClipId, next, true);
       }
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [togglePlay, rewindAndPlay]);
+  }, [togglePlay, rewindAndPlay, selectedClipId, audioTracks]);
 
   const selectedTrackUI = selected ? TRACK_UI.find((t) => t.id === selected.track) : null;
   const selectedStep = selected ? pattern[selected.track][selected.step] : null;
@@ -588,6 +603,7 @@ export default function App() {
         recElapsed={recElapsed}
         selectedClipId={selectedClipId}
         setSelectedClipId={setSelectedClipId}
+        engineRef={engineRef}
         fileInputRef={fileInputRef}
         scrollRef={timelineScrollRef}
         onImportFiles={importFiles}
@@ -613,7 +629,9 @@ export default function App() {
         return (
           <ClipEditor
             clip={clip}
+            bpm={bpm}
             onClose={() => setSelectedClipId(null)}
+            onOffset={(v) => setAudioOffset(clip.id, v, true)}
             onPitch={(v) => setAudioPitch(clip.id, v)}
             onRate={(v) => setAudioRate(clip.id, v)}
             onRegionGain={(v) => setAudioRegionGain(clip.id, v)}
@@ -924,7 +942,7 @@ function NumField({ label, value, min, max, onChange, width = "w-20" }: {
 
 function Timeline({
   tracks, bpm, zoom, setZoom, snap, setSnap, transportTime, playing,
-  isRecording, recElapsed, selectedClipId, setSelectedClipId,
+  isRecording, recElapsed, selectedClipId, setSelectedClipId, engineRef,
   fileInputRef, scrollRef, onImportFiles, onToggleRecord, onDrop, onDragOver, onSeek,
   onTrackVolume, onTrackMute, onTrackSolo, onTrackPan, onTrackOffset, onTrackRename, onTrackDelete,
 }: {
@@ -940,6 +958,7 @@ function Timeline({
   recElapsed: number;
   selectedClipId: string | null;
   setSelectedClipId: (id: string | null) => void;
+  engineRef: React.RefObject<AudioEngine | null>;
   fileInputRef: React.RefObject<HTMLInputElement | null>;
   scrollRef: React.RefObject<HTMLDivElement | null>;
   onImportFiles: (files: FileList | File[]) => void;
@@ -1085,6 +1104,37 @@ function Timeline({
           >
             <TimelineRuler width={timelineWidth} pixelsPerBar={zoom} barCount={barCount} />
           </div>
+
+          {/* live recording lane — sits above tracks while recording */}
+          {isRecording && engineRef.current && (
+            <>
+              <div
+                className="sticky left-0 z-20 bg-card border-b border-r border-rose-500/50 p-2 flex flex-col gap-1.5 animate-pulse-slow"
+                style={{ width: `${headerColWidth}px`, height: `${rowHeight}px` }}
+              >
+                <div className="flex items-center gap-1.5">
+                  <Mic className="h-3 w-3 text-rose-500" />
+                  <span className="text-[10px] font-mono text-rose-400 uppercase tracking-widest">live rec</span>
+                  <span className="text-[10px] font-mono text-muted-foreground ml-auto tabular-nums">
+                    {formatTime(recElapsed)}
+                  </span>
+                </div>
+                <div className="text-[10px] text-muted-foreground font-mono">
+                  @ {formatTimeLong(engineRef.current.recordStartedTransport)}
+                </div>
+              </div>
+              <div
+                className="relative border-b border-rose-500/30 bg-rose-500/5"
+                style={{ width: `${timelineWidth}px`, height: `${rowHeight}px` }}
+              >
+                <LiveRecordingLane
+                  engineRef={engineRef}
+                  pixelsPerSecond={pixelsPerSecond}
+                  rowHeight={rowHeight}
+                />
+              </div>
+            </>
+          )}
 
           {/* track rows */}
           {tracks.map((t, idx) => (
@@ -1287,6 +1337,101 @@ function TrackRow({
   );
 }
 
+function LiveRecordingLane({ engineRef, pixelsPerSecond, rowHeight }: {
+  engineRef: React.RefObject<AudioEngine | null>;
+  pixelsPerSecond: number;
+  rowHeight: number;
+}) {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const labelRef = useRef<HTMLDivElement>(null);
+  const wfH = rowHeight - 16 - 4;
+
+  useEffect(() => {
+    let raf = 0;
+    const draw = () => {
+      const eng = engineRef.current;
+      if (!eng || !eng.ctx) {
+        raf = requestAnimationFrame(draw);
+        return;
+      }
+      const peaksLen = eng.recordingPeaksLen / 2;
+      const sampleRate = eng.ctx.sampleRate;
+      const samplesPerPeak = eng.recordingSamplesPerPeak;
+      const durationSec = (peaksLen * samplesPerPeak) / sampleRate;
+      const offsetSec = eng.recordStartedTransport;
+      const width = Math.max(2, Math.ceil(durationSec * pixelsPerSecond));
+      const left = offsetSec * pixelsPerSecond;
+
+      const container = containerRef.current;
+      const label = labelRef.current;
+      if (container) {
+        container.style.left = `${left}px`;
+        container.style.width = `${width}px`;
+      }
+      if (label) {
+        label.textContent = `● rec · ${durationSec.toFixed(1)}s`;
+      }
+
+      const canvas = canvasRef.current;
+      if (canvas && peaksLen > 0) {
+        const dpr = window.devicePixelRatio || 1;
+        const targetW = Math.max(1, width);
+        if (canvas.width !== targetW * dpr || canvas.height !== wfH * dpr) {
+          canvas.width = targetW * dpr;
+          canvas.height = wfH * dpr;
+          canvas.style.width = `${targetW}px`;
+          canvas.style.height = `${wfH}px`;
+        }
+        const ctx = canvas.getContext("2d");
+        if (ctx) {
+          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+          ctx.clearRect(0, 0, targetW, wfH);
+          const peaks = eng.recordingPeaks;
+          const mid = wfH / 2;
+          ctx.fillStyle = "#f43f5e";
+          const peaksPerPx = peaksLen / targetW;
+          for (let x = 0; x < targetW; x++) {
+            const startP = Math.floor(x * peaksPerPx);
+            const endP = Math.min(peaksLen, Math.floor((x + 1) * peaksPerPx) + 1);
+            let mn = 1, mx = -1;
+            for (let p = startP; p < endP; p++) {
+              const lo = peaks[p * 2];
+              const hi = peaks[p * 2 + 1];
+              if (lo < mn) mn = lo;
+              if (hi > mx) mx = hi;
+            }
+            if (mn > mx) continue;
+            const top = mid - mx * mid * 0.95;
+            const bot = mid - mn * mid * 0.95;
+            ctx.fillRect(x, top, 1, Math.max(1, bot - top));
+          }
+        }
+      }
+      raf = requestAnimationFrame(draw);
+    };
+    raf = requestAnimationFrame(draw);
+    return () => cancelAnimationFrame(raf);
+  }, [engineRef, pixelsPerSecond, wfH]);
+
+  return (
+    <div
+      ref={containerRef}
+      className="absolute top-1 bottom-1 rounded overflow-hidden border-2 border-rose-500 bg-rose-500/15 shadow-md shadow-rose-500/30"
+      style={{ left: 0, width: 2 }}
+    >
+      <div
+        ref={labelRef}
+        className="text-[10px] font-mono px-1.5 bg-rose-500/50 text-rose-50 truncate"
+        style={{ height: 16, lineHeight: "16px" }}
+      >
+        ● rec
+      </div>
+      <canvas ref={canvasRef} className="block" />
+    </div>
+  );
+}
+
 function ClipRegion({ track, pixelsPerSecond, height, snapBeats, bpm, selected, onSelect, onOffset }: {
   track: AudioClipUI;
   pixelsPerSecond: number;
@@ -1455,10 +1600,12 @@ function Waveform({ buffer, width, height, color = "#10b981" }: {
 }
 
 function ClipEditor({
-  clip, onClose, onPitch, onRate, onRegionGain, onReverse, onApplyAutotune, onToggleAutotune,
+  clip, bpm, onClose, onOffset, onPitch, onRate, onRegionGain, onReverse, onApplyAutotune, onToggleAutotune,
 }: {
   clip: AudioClipUI;
+  bpm: number;
   onClose: () => void;
+  onOffset: (sec: number) => void;
   onPitch: (semis: number) => void;
   onRate: (rate: number) => void;
   onRegionGain: (db: number) => void;
@@ -1466,6 +1613,10 @@ function ClipEditor({
   onApplyAutotune: (opts: AutotuneOpts, onProgress?: (p: number) => void) => Promise<void>;
   onToggleAutotune: (enabled: boolean) => void;
 }) {
+  const secondsPerBeat = 60 / bpm;
+  function nudge(deltaSec: number) {
+    onOffset(Math.max(0, Math.round((clip.offset + deltaSec) * 1000) / 1000));
+  }
   return (
     <div className="rounded-lg border bg-card overflow-hidden">
       <div className="flex items-center gap-2 px-4 py-2 border-b border-border bg-muted/30">
@@ -1485,6 +1636,80 @@ function ClipEditor({
       <div className="grid grid-cols-1 md:grid-cols-[260px_1fr]">
         {/* left: controls */}
         <div className="p-4 space-y-4 border-r border-border">
+          <div className="space-y-1">
+            <div className="flex items-center justify-between">
+              <label className="text-xs uppercase tracking-wider text-muted-foreground">
+                Position <span className="opacity-60 normal-case tracking-normal">(start offset)</span>
+              </label>
+              <span className="text-xs font-mono tabular-nums text-foreground">
+                {clip.offset.toFixed(3)} s
+              </span>
+            </div>
+            <div className="flex items-center gap-1">
+              <button
+                onClick={() => nudge(-0.1)}
+                className="h-8 px-1.5 rounded-md border border-border hover:bg-accent cursor-pointer text-[10px] font-mono"
+                title="−100 ms"
+              >
+                −100ms
+              </button>
+              <button
+                onClick={() => nudge(-0.01)}
+                className="h-8 px-1.5 rounded-md border border-border hover:bg-accent cursor-pointer text-[10px] font-mono"
+                title="−10 ms"
+              >
+                −10ms
+              </button>
+              <button
+                onClick={() => nudge(-0.001)}
+                className="h-8 px-1.5 rounded-md border border-border hover:bg-accent cursor-pointer text-[10px] font-mono"
+                title="−1 ms"
+              >
+                −1ms
+              </button>
+              <button
+                onClick={() => nudge(0.001)}
+                className="h-8 px-1.5 rounded-md border border-border hover:bg-accent cursor-pointer text-[10px] font-mono"
+                title="+1 ms"
+              >
+                +1ms
+              </button>
+              <button
+                onClick={() => nudge(0.01)}
+                className="h-8 px-1.5 rounded-md border border-border hover:bg-accent cursor-pointer text-[10px] font-mono"
+                title="+10 ms"
+              >
+                +10ms
+              </button>
+              <button
+                onClick={() => nudge(0.1)}
+                className="h-8 px-1.5 rounded-md border border-border hover:bg-accent cursor-pointer text-[10px] font-mono"
+                title="+100 ms"
+              >
+                +100ms
+              </button>
+            </div>
+            <div className="flex items-center gap-1">
+              <button
+                onClick={() => nudge(-secondsPerBeat)}
+                className="h-7 flex-1 rounded-md border border-border hover:bg-accent cursor-pointer text-[10px] font-mono"
+                title={`back one beat (${(secondsPerBeat * 1000).toFixed(0)} ms)`}
+              >
+                ← beat
+              </button>
+              <button
+                onClick={() => nudge(secondsPerBeat)}
+                className="h-7 flex-1 rounded-md border border-border hover:bg-accent cursor-pointer text-[10px] font-mono"
+                title={`forward one beat (${(secondsPerBeat * 1000).toFixed(0)} ms)`}
+              >
+                beat →
+              </button>
+            </div>
+            <p className="text-[10px] text-muted-foreground font-mono pt-0.5">
+              also: arrow keys ← / → when a clip is selected (shift = 100 ms · ctrl = 1 ms)
+            </p>
+          </div>
+
           <NumStepper
             label="Pitch Shift"
             value={clip.pitchShift}

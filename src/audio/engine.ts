@@ -105,6 +105,14 @@ export class AudioEngine {
   private recordChunks: Blob[] = [];
   recordStartedAt = 0;
 
+  // live waveform peaks captured while recording (pairs of [min, max])
+  recordingPeaks: Float32Array = new Float32Array(0);
+  recordingPeaksLen = 0;
+  recordingSamplesPerPeak = 1024;
+  private recordSourceNode?: MediaStreamAudioSourceNode;
+  private recordTapNode?: AudioWorkletNode;
+  private recordTapSink?: GainNode;
+
   bpm = 140;
   swing = 0;       // 0..0.65 — delays the off 16th
   pattern: Pattern = emptyPattern(16);
@@ -123,10 +131,24 @@ export class AudioEngine {
   private scheduleAheadSec = 0.12;
   private intervalId: number | null = null;
 
+  private workletsLoaded = new Set<string>();
+  private async ensureWorklet(url: string) {
+    if (!this.ctx) throw new Error("audio context missing");
+    if (this.workletsLoaded.has(url)) return;
+    try {
+      await this.ctx.audioWorklet.addModule(url);
+      this.workletsLoaded.add(url);
+    } catch (err) {
+      console.error("worklet load failed", url, err);
+      throw err;
+    }
+  }
+
   async init() {
     this.ctx = new AudioContext({ latencyHint: "interactive" });
-    await this.ctx.audioWorklet.addModule("/worklets/limiter.js");
-    await this.ctx.audioWorklet.addModule("/worklets/saturator.js");
+    await this.ensureWorklet("/worklets/limiter.js");
+    await this.ensureWorklet("/worklets/saturator.js");
+    // recorder-tap is loaded lazily on first record — keeps init fast and resilient
 
     this.master = this.ctx.createGain();
     this.master.gain.value = this.masterGain;
@@ -433,7 +455,13 @@ export class AudioEngine {
   recordStartedTransport = 0;
 
   async startRecording(): Promise<void> {
-    if (this.recordingState === "recording") return;
+    if (this.recordingState === "recording" || !this.ctx) return;
+    // load the live-waveform worklet lazily — engine may have been init'd before this module existed
+    try {
+      await this.ensureWorklet("/worklets/recorder-tap.js");
+    } catch {
+      // can still record without live waveform — fall through
+    }
     this.recordStream = await navigator.mediaDevices.getUserMedia({
       audio: {
         echoCancellation: false,
@@ -452,8 +480,48 @@ export class AudioEngine {
     this.recorder.start();
     this.recordingState = "recording";
     this.recordStartedAt = performance.now();
-    // capture transport position so the recording aligns with where you started singing
     this.recordStartedTransport = this.isPlaying ? this.getCurrentTime() : (this.pendingSeek ?? 0);
+
+    // live waveform tap — best-effort, doesn't fail recording if tap can't be set up
+    this.recordingPeaks = new Float32Array(2048);
+    this.recordingPeaksLen = 0;
+    if (this.workletsLoaded.has("/worklets/recorder-tap.js")) {
+      try {
+        this.recordSourceNode = this.ctx.createMediaStreamSource(this.recordStream);
+        this.recordTapNode = new AudioWorkletNode(this.ctx, "recorder-tap");
+        this.recordTapNode.port.onmessage = (e) => this.appendRecordingPeaks(e.data as Float32Array);
+        this.recordTapSink = this.ctx.createGain();
+        this.recordTapSink.gain.value = 0;
+        this.recordSourceNode
+          .connect(this.recordTapNode)
+          .connect(this.recordTapSink)
+          .connect(this.ctx.destination);
+      } catch (err) {
+        console.warn("live waveform tap unavailable — recording continues without preview", err);
+        this.teardownRecordingTap();
+      }
+    }
+  }
+
+  private appendRecordingPeaks(peaks: Float32Array) {
+    const needed = this.recordingPeaksLen + peaks.length;
+    if (needed > this.recordingPeaks.length) {
+      const next = new Float32Array(Math.max(needed, this.recordingPeaks.length * 2));
+      next.set(this.recordingPeaks);
+      this.recordingPeaks = next;
+    }
+    this.recordingPeaks.set(peaks, this.recordingPeaksLen);
+    this.recordingPeaksLen += peaks.length;
+  }
+
+  private teardownRecordingTap() {
+    try { this.recordSourceNode?.disconnect(); } catch { /* noop */ }
+    try { this.recordTapNode?.port.close(); } catch { /* noop */ }
+    try { this.recordTapNode?.disconnect(); } catch { /* noop */ }
+    try { this.recordTapSink?.disconnect(); } catch { /* noop */ }
+    this.recordSourceNode = undefined;
+    this.recordTapNode = undefined;
+    this.recordTapSink = undefined;
   }
 
   async stopRecording(): Promise<{ name: string; buffer: AudioBuffer; offset: number } | null> {
@@ -469,6 +537,7 @@ export class AudioEngine {
     rec.stop();
     const blob = await done;
     stream?.getTracks().forEach((t) => t.stop());
+    this.teardownRecordingTap();
     this.recorder = null;
     this.recordStream = null;
     this.recordChunks = [];
