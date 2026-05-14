@@ -339,7 +339,8 @@ export class AudioEngine {
   setClipRate(id: string, rate: number) {
     const c = this.audioClips.find((x) => x.id === id);
     if (!c) return;
-    c.playbackRate = Math.max(0.25, Math.min(4, rate));
+    // wide range so a short take can be stretched across the whole beat
+    c.playbackRate = Math.max(0.1, Math.min(8, rate));
     if (c.source) c.source.playbackRate.value = c.playbackRate;
   }
 

@@ -618,6 +618,7 @@ export default function App() {
         }
         onTrackPan={setAudioPan}
         onTrackOffset={setAudioOffset}
+        onTrackRate={setAudioRate}
         onTrackRename={renameAudio}
         onTrackDelete={removeAudioTrack}
       />
@@ -944,7 +945,7 @@ function Timeline({
   tracks, bpm, zoom, setZoom, snap, setSnap, transportTime, playing,
   isRecording, recElapsed, selectedClipId, setSelectedClipId, engineRef,
   fileInputRef, scrollRef, onImportFiles, onToggleRecord, onDrop, onDragOver, onSeek,
-  onTrackVolume, onTrackMute, onTrackSolo, onTrackPan, onTrackOffset, onTrackRename, onTrackDelete,
+  onTrackVolume, onTrackMute, onTrackSolo, onTrackPan, onTrackOffset, onTrackRate, onTrackRename, onTrackDelete,
 }: {
   tracks: AudioClipUI[];
   bpm: number;
@@ -971,6 +972,7 @@ function Timeline({
   onTrackSolo: (id: string) => void;
   onTrackPan: (id: string, pan: number) => void;
   onTrackOffset: (id: string, off: number, commit: boolean) => void;
+  onTrackRate: (id: string, rate: number) => void;
   onTrackRename: (id: string, name: string) => void;
   onTrackDelete: (id: string) => void;
 }) {
@@ -1159,6 +1161,7 @@ function Timeline({
               onSolo={() => onTrackSolo(t.id)}
               onPan={(p) => onTrackPan(t.id, p)}
               onOffset={(o, commit) => onTrackOffset(t.id, o, commit)}
+              onRate={(r) => onTrackRate(t.id, r)}
               onRename={(n) => onTrackRename(t.id, n)}
               onDelete={() => onTrackDelete(t.id)}
             />
@@ -1221,7 +1224,7 @@ function TimelineRuler({ width, pixelsPerBar, barCount }: {
 
 function TrackRow({
   idx, track, headerColWidth, timelineWidth, rowHeight, pixelsPerSecond, snap, bpm, selected,
-  onSelect, onLaneClick, onVolume, onMute, onSolo, onPan, onOffset, onRename, onDelete,
+  onSelect, onLaneClick, onVolume, onMute, onSolo, onPan, onOffset, onRate, onRename, onDelete,
 }: {
   idx: number;
   track: AudioClipUI;
@@ -1239,6 +1242,7 @@ function TrackRow({
   onSolo: () => void;
   onPan: (p: number) => void;
   onOffset: (o: number, commit: boolean) => void;
+  onRate: (rate: number) => void;
   onRename: (n: string) => void;
   onDelete: () => void;
 }) {
@@ -1331,6 +1335,7 @@ function TrackRow({
           selected={selected}
           onSelect={onSelect}
           onOffset={onOffset}
+          onRate={onRate}
         />
       </div>
     </>
@@ -1432,7 +1437,7 @@ function LiveRecordingLane({ engineRef, pixelsPerSecond, rowHeight }: {
   );
 }
 
-function ClipRegion({ track, pixelsPerSecond, height, snapBeats, bpm, selected, onSelect, onOffset }: {
+function ClipRegion({ track, pixelsPerSecond, height, snapBeats, bpm, selected, onSelect, onOffset, onRate }: {
   track: AudioClipUI;
   pixelsPerSecond: number;
   height: number;
@@ -1441,13 +1446,16 @@ function ClipRegion({ track, pixelsPerSecond, height, snapBeats, bpm, selected, 
   selected: boolean;
   onSelect: () => void;
   onOffset: (o: number, commit: boolean) => void;
+  onRate: (rate: number) => void;
 }) {
   const left = track.offset * pixelsPerSecond;
-  const width = Math.max(4, track.duration * pixelsPerSecond / track.playbackRate);
+  const visualSec = track.duration / track.playbackRate;
+  const width = Math.max(4, visualSec * pixelsPerSecond);
   const labelH = 16;
   const wfH = height - labelH - 4;
 
   const dragRef = useRef<{ startX: number; startOffset: number; moved: boolean; lastSec: number } | null>(null);
+  const stretchRef = useRef<{ clipLeftPx: number } | null>(null);
 
   function onPointerDown(e: React.PointerEvent) {
     if ((e.target as HTMLElement).tagName === "INPUT") return;
@@ -1462,7 +1470,6 @@ function ClipRegion({ track, pixelsPerSecond, height, snapBeats, bpm, selected, 
     const rawSec = dragRef.current.startOffset + dx / pixelsPerSecond;
     const snapped = Math.round(snapSeconds(rawSec, snapBeats, bpm) * 1000) / 1000;
     dragRef.current.lastSec = snapped;
-    // commit=false → engine keeps current BufferSource playing without stop/start glitches
     onOffset(snapped, false);
   }
   function onPointerUp(e: React.PointerEvent) {
@@ -1471,12 +1478,39 @@ function ClipRegion({ track, pixelsPerSecond, height, snapBeats, bpm, selected, 
     dragRef.current = null;
     if (ref) {
       if (ref.moved) {
-        // commit the final position — this is the only time we restart the source
         onOffset(ref.lastSec, true);
       } else {
         onSelect();
       }
     }
+  }
+
+  // ----- right-edge stretch handle -----
+  function onStretchPointerDown(e: React.PointerEvent) {
+    e.stopPropagation();
+    e.preventDefault();
+    const parent = (e.currentTarget as HTMLElement).parentElement;
+    if (!parent) return;
+    const rect = parent.getBoundingClientRect();
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    stretchRef.current = { clipLeftPx: rect.left };
+  }
+  function onStretchPointerMove(e: React.PointerEvent) {
+    if (!stretchRef.current) return;
+    const desiredPx = e.clientX - stretchRef.current.clipLeftPx;
+    let desiredSec = Math.max(0.1, desiredPx / pixelsPerSecond);
+    if (snapBeats > 0) {
+      const secondsPerBeat = 60 / bpm;
+      const grid = snapBeats * secondsPerBeat;
+      desiredSec = Math.max(grid, Math.round(desiredSec / grid) * grid);
+    }
+    // newRate = source duration / desired visual duration. Clamped in engine.
+    const newRate = track.duration / desiredSec;
+    onRate(newRate);
+  }
+  function onStretchPointerUp(e: React.PointerEvent) {
+    (e.currentTarget as HTMLElement).releasePointerCapture?.(e.pointerId);
+    stretchRef.current = null;
   }
 
   return (
@@ -1514,6 +1548,19 @@ function ClipRegion({ track, pixelsPerSecond, height, snapBeats, bpm, selected, 
         )}
       </div>
       <Waveform buffer={track.buffer} width={Math.floor(width)} height={wfH} color={track.color} />
+
+      {/* right-edge stretch handle — drag to time-stretch (modifies playback rate live) */}
+      <div
+        onPointerDown={onStretchPointerDown}
+        onPointerMove={onStretchPointerMove}
+        onPointerUp={onStretchPointerUp}
+        onPointerCancel={onStretchPointerUp}
+        onClick={(e) => e.stopPropagation()}
+        className="absolute top-0 right-0 h-full w-2.5 cursor-ew-resize z-20 hover:bg-foreground/30 active:bg-foreground/50 flex items-center justify-center"
+        title={`stretch — ${visualSec.toFixed(2)}s · ${track.playbackRate.toFixed(3)}×`}
+      >
+        <div className="h-6 w-0.5 bg-foreground/60 rounded" />
+      </div>
     </div>
   );
 }
